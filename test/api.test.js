@@ -407,3 +407,87 @@ test("receipt retains price and shop snapshots after editing and reports aggrega
     all.reduce((n, s) => n + s.totalMinor, 0),
   );
 });
+
+test("barcode uniqueness is enforced within a shop without leaking across shops", async () => {
+  await post(a, "/products", { ...pbody, barcode: "  MixedCase-123  " }).expect(201);
+  await post(a, "/products", { ...pbody, barcode: "mixedcase-123" })
+    .expect(409)
+    .then((r) => assert.match(r.body.message, /barcode.*already assigned/i));
+  const crossShop = await post(b, "/products", {
+    ...pbody,
+    barcode: "mixedcase-123",
+  }).expect(201);
+  assert.equal(crossShop.body.shopId, shopB._id);
+  await put(a, "/products/" + crossShop.body._id, {
+    ...pbody,
+    barcode: "another-code",
+  }).expect(404);
+});
+
+test("category and custom-unit management is tenant-scoped and duplicate-safe", async () => {
+  const categoryA = (await post(a, "/categories", {
+    name: "Fresh Foods",
+    description: "Produce",
+  }).expect(201)).body;
+  await post(a, "/categories", { name: " fresh   foods " }).expect(409);
+  const categoryB = (await post(b, "/categories", {
+    name: "Fresh Foods",
+  }).expect(201)).body;
+  assert.notEqual(String(categoryA._id), String(categoryB._id));
+  assert.equal((await get(b, "/categories")).body.some((c) => String(c._id) === String(categoryA._id)), false);
+  await put(b, "/categories/" + categoryA._id, {
+    name: "Stolen Category",
+    description: "",
+    active: true,
+  }).expect(404);
+
+  const unitA = (await post(a, "/units", {
+    name: "Dozen",
+    symbol: "dozen",
+    allowDecimal: false,
+  }).expect(201)).body;
+  await post(a, "/units", {
+    name: "Other name",
+    symbol: "DOZEN",
+    allowDecimal: false,
+  }).expect(409);
+  const unitB = (await post(b, "/units", {
+    name: "Dozen",
+    symbol: "dozen",
+    allowDecimal: false,
+  }).expect(201)).body;
+  assert.notEqual(String(unitA._id), String(unitB._id));
+  assert.equal((await get(b, "/units")).body.custom.some((u) => String(u._id) === String(unitA._id)), false);
+  await put(b, "/units/" + unitA._id, {
+    name: "Stolen Unit",
+    symbol: "dozen",
+    allowDecimal: false,
+    active: true,
+  }).expect(404);
+
+  const customProduct = (await post(a, "/products", {
+    ...pbody,
+    barcode: "custom-dozen-product",
+    unit: unitA.symbol,
+    categoryId: categoryA._id,
+  }).expect(201)).body;
+  assert.equal(customProduct.categoryId, categoryA._id);
+  assert.equal(customProduct.unit, unitA.symbol);
+  await put(a, "/units/" + unitA._id, {
+    name: "Dozen",
+    symbol: "dozen",
+    allowDecimal: false,
+    active: false,
+  }).expect(200);
+  await put(a, "/products/" + customProduct._id, {
+    ...pbody,
+    barcode: "custom-dozen-product",
+    unit: unitA.symbol,
+    categoryId: categoryA._id,
+  }).expect(200);
+  await post(a, "/products", {
+    ...pbody,
+    barcode: "inactive-unit-new-product",
+    unit: unitA.symbol,
+  }).expect(400);
+});

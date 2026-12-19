@@ -792,6 +792,17 @@ export function createApp({ storageClient = createClient } = {}) {
           );
       if (!isNew && !p) fail(404, "Product not found");
 
+      if (b.barcode) {
+        const escapedBarcode = b.barcode.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const duplicate = await Product.exists({
+          ...scoped(req),
+          barcode: new RegExp(`^${escapedBarcode}$`, "i"),
+          ...(p ? { _id: { $ne: p._id } } : {}),
+        }).session(session);
+        if (duplicate)
+          fail(409, "This barcode is already assigned to another product.");
+      }
+
       let categoryDoc = null;
       if (b.categoryId) {
         categoryDoc = await Category.findOne({
