@@ -99,6 +99,68 @@ export const imageSchema = z
     }
   });
 
+export const DEFAULT_UNITS = [
+  {
+    symbol: "piece",
+    name: "Piece",
+    allowDecimal: false,
+    isDefault: true,
+    legacy: false,
+  },
+  {
+    symbol: "kg",
+    name: "Kilogram (kg)",
+    allowDecimal: true,
+    isDefault: true,
+    legacy: false,
+  },
+  {
+    symbol: "litre",
+    name: "Litre (L)",
+    allowDecimal: true,
+    isDefault: true,
+    legacy: false,
+  },
+  {
+    symbol: "pack",
+    name: "Pack",
+    allowDecimal: false,
+    isDefault: true,
+    legacy: false,
+  },
+  {
+    symbol: "g",
+    name: "Gram (g · legacy)",
+    allowDecimal: true,
+    isDefault: true,
+    legacy: true,
+  },
+];
+
+export const DEFAULT_UNIT_SYMBOLS = DEFAULT_UNITS.map((u) => u.symbol);
+
+export const UNIT_SYMBOL_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,23}$/;
+
+export function normalizeTextKey(raw) {
+  return String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+}
+
+export function unitRequiresWholeNumber(unitSymbol, customUnitMap = null) {
+  if (["piece", "pack"].includes(unitSymbol)) return true;
+  if (["kg", "g", "litre"].includes(unitSymbol)) return false;
+  if (customUnitMap) {
+    const custom =
+      customUnitMap instanceof Map
+        ? customUnitMap.get(String(unitSymbol || "").toLowerCase())
+        : customUnitMap[String(unitSymbol || "").toLowerCase()];
+    if (custom) return !custom.allowDecimal;
+  }
+  return true;
+}
+
 export const productSchema = z.object({
   name: z.string().trim().min(1).max(160),
   barcode: z.string().trim().max(80).default(""),
@@ -113,7 +175,13 @@ export const productSchema = z.object({
       "SKU must be 2–40 characters using A-Z, 0-9, '-' or '_'",
     ),
   brand: z.string().trim().max(80).default(""),
-  unit: z.enum(["piece", "kg", "g", "litre", "pack"]).default("piece"),
+  unit: z
+    .string()
+    .trim()
+    .min(1)
+    .max(24)
+    .regex(UNIT_SYMBOL_REGEX, "Invalid unit symbol")
+    .default("piece"),
   categoryId: id.nullable().default(null),
   priceMinor: money,
   costMinor: money.default(0),
@@ -139,15 +207,15 @@ export const saleSchema = z.object({
   receivedMinor: money.default(0),
 });
 
-export function calculateSale(products, items, discountBps = 0) {
+export function calculateSale(products, items, discountBps = 0, customUnitMap = null) {
   const seen = new Set();
   const lines = items.map((item) => {
     if (seen.has(item.productId)) fail(400, "Duplicate product in cart");
     seen.add(item.productId);
     const p = products.find((p) => String(p._id) === item.productId);
     if (!p || !p.active) fail(400, "A product is unavailable");
-    if (["piece", "pack"].includes(p.unit) && item.qtyMilli % 1000 !== 0)
-      fail(400, "Piece and pack quantities must be whole numbers");
+    if (unitRequiresWholeNumber(p.unit, customUnitMap) && item.qtyMilli % 1000 !== 0)
+      fail(400, `Quantities for unit "${p.unit}" must be whole numbers`);
     if (p.stockMilli < item.qtyMilli)
       fail(409, `Insufficient stock: ${p.name}`);
     const subtotalMinor = roundedRatio(p.priceMinor, item.qtyMilli, 1000);

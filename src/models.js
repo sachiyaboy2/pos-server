@@ -99,12 +99,31 @@ const categorySchema = new Schema(
   {
     shopId: { type: Schema.Types.ObjectId, required: true, index: true },
     name: String,
+    normalizedName: { type: String, default: "" },
+    description: { type: String, default: "" },
     active: { type: Boolean, default: true },
   },
   opts,
 );
 categorySchema.index({ shopId: 1, name: 1 }, { unique: true });
 export const Category = model("Category", categorySchema);
+
+const unitSchema = new Schema(
+  {
+    shopId: { type: Schema.Types.ObjectId, required: true, index: true },
+    name: { type: String, required: true },
+    symbol: { type: String, required: true },
+    normalizedName: { type: String, required: true },
+    normalizedSymbol: { type: String, required: true },
+    description: { type: String, default: "" },
+    allowDecimal: { type: Boolean, default: false },
+    active: { type: Boolean, default: true },
+  },
+  opts,
+);
+unitSchema.index({ shopId: 1, normalizedSymbol: 1 }, { unique: true });
+unitSchema.index({ shopId: 1, normalizedName: 1 }, { unique: true });
+export const Unit = model("Unit", unitSchema);
 
 const productSchema = new Schema(
   {
@@ -536,6 +555,7 @@ export async function initModels() {
     AuthSession,
     Counter,
     Category,
+    Unit,
     Product,
     Sale,
     Movement,

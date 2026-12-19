@@ -8,6 +8,7 @@ import {
   User,
   Counter,
   Category,
+  Unit,
   Product,
   Sale,
   Movement,
@@ -31,6 +32,8 @@ import {
   colomboDayRange,
   colomboMonthStart,
   saleSchema,
+  normalizeTextKey,
+  unitRequiresWholeNumber,
 } from "./domain.js";
 import { roles, withShop } from "./auth.js";
 import {
@@ -106,11 +109,15 @@ export async function executeSaleInSession({
     return { sale: existing, duplicate: true };
   }
 
-  const products = await Product.find({
-    ...scoped(req),
-    _id: { $in: body.items.map((i) => i.productId) },
-  }).session(session);
-  const totals = calculateSale(products, body.items, body.discountBps);
+  const [products, customUnits] = await Promise.all([
+    Product.find({
+      ...scoped(req),
+      _id: { $in: body.items.map((i) => i.productId) },
+    }).session(session),
+    Unit.find(scoped(req)).session(session),
+  ]);
+  const customUnitMap = new Map(customUnits.map((u) => [u.normalizedSymbol, u]));
+  const totals = calculateSale(products, body.items, body.discountBps, customUnitMap);
 
   if (body.paymentMethod === "cash" && body.receivedMinor < totals.totalMinor)
     fail(400, "Cash received is less than total");
@@ -799,7 +806,7 @@ export function mountTenantOperations(app) {
           .array(
             z.object({
               name: z.string().max(160),
-              unit: z.string().max(20),
+              unit: z.string().max(24),
               qtyMilli: z.number().int().min(0).max(100000000),
               priceMinor: money,
               lineTotalMinor: money,
@@ -1508,6 +1515,8 @@ export function mountTenantOperations(app) {
       const seen = new Set();
       let subtotalMinor = 0;
       const items = [];
+      const customUnits = await Unit.find(scoped(req)).session(session);
+      const customUnitMap = new Map(customUnits.map((u) => [u.normalizedSymbol, u]));
       for (const item of b.items) {
         if (seen.has(item.productId)) fail(400, "Duplicate product in purchase order");
         seen.add(item.productId);
@@ -1516,8 +1525,8 @@ export function mountTenantOperations(app) {
           ...scoped(req),
         }).session(session);
         if (!p) fail(400, "Product not found in this shop");
-        if (["piece", "pack"].includes(p.unit) && item.orderedQtyMilli % 1000 !== 0)
-          fail(400, "Piece and pack quantities must be whole numbers");
+        if (unitRequiresWholeNumber(p.unit, customUnitMap) && item.orderedQtyMilli % 1000 !== 0)
+          fail(400, `Quantities for unit "${p.unit}" must be whole numbers`);
         const lineTotalMinor = roundedRatio(
           item.unitCostMinor,
           item.orderedQtyMilli,

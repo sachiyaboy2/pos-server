@@ -18,6 +18,7 @@ import {
   User,
   AuthSession,
   Category,
+  Unit,
   Product,
   Sale,
   Movement,
@@ -34,6 +35,11 @@ import {
   imageSchema,
   deriveShopCode,
   buildSku,
+  DEFAULT_UNITS,
+  DEFAULT_UNIT_SYMBOLS,
+  UNIT_SYMBOL_REGEX,
+  normalizeTextKey,
+  unitRequiresWholeNumber,
 } from "./domain.js";
 import { auth, roles, withShop, sessionCookie, publicUser } from "./auth.js";
 import { config } from "./config.js";
@@ -470,32 +476,287 @@ export function createApp({ storageClient = createClient } = {}) {
       }),
     );
   });
-  app.get("/api/categories", async (req, res) =>
-    res.json(await Category.find(scoped(req)).sort({ name: 1 })),
-  );
-  app.post("/api/categories", owner, async (req, res) => {
-    const b = z.object({ name }).parse(req.body);
-    res
-      .status(201)
-      .json(
-        await withShop(
-          req,
-          async ({ session }) =>
-            (await Category.create([{ ...b, ...scoped(req) }], { session }))[0],
-        ),
-      );
+  // --- SHOP-SCOPED CATEGORY MANAGEMENT ---
+  const categoryInput = z.object({
+    name,
+    description: z.string().trim().max(300).default(""),
+    active: z.boolean().default(true),
   });
+
+  app.get("/api/categories", async (req, res) => {
+    const f = scoped(req);
+    if (req.query.active === "true") f.active = true;
+    const q = String(req.query.q || "").trim().toLowerCase();
+    const [categories, productAgg] = await Promise.all([
+      Category.find(f).sort({ name: 1 }).lean(),
+      Product.aggregate([
+        { $match: { shopId: req.user.shopId, categoryId: { $ne: null } } },
+        {
+          $group: {
+            _id: "$categoryId",
+            productCount: { $sum: 1 },
+            activeProductCount: { $sum: { $cond: ["$active", 1, 0] } },
+          },
+        },
+      ]),
+    ]);
+    const counts = new Map(productAgg.map((x) => [String(x._id), x]));
+    let out = categories.map((c) => {
+      const stat = counts.get(String(c._id));
+      return {
+        ...c,
+        description: c.description || "",
+        productCount: stat?.productCount || 0,
+        activeProductCount: stat?.activeProductCount || 0,
+      };
+    });
+    if (q) {
+      out = out.filter((c) =>
+        `${c.name} ${c.description || ""}`.toLowerCase().includes(q),
+      );
+    }
+    res.json(out);
+  });
+
+  app.post("/api/categories", owner, async (req, res) => {
+    const b = categoryInput.parse(req.body);
+    const norm = normalizeTextKey(b.name);
+    res.status(201).json(
+      await withShop(req, async ({ session }) => {
+        const dup = await Category.exists({
+          ...scoped(req),
+          $or: [
+            { normalizedName: norm },
+            { name: new RegExp(`^${b.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
+          ],
+        }).session(session);
+        if (dup) fail(409, `Category "${b.name}" already exists in this shop`);
+        const [created] = await Category.create(
+          [{ ...b, normalizedName: norm, ...scoped(req) }],
+          { session },
+        );
+        await audit(req, "category.create", { categoryId: created._id, name: created.name }, session);
+        return { ...created.toObject(), productCount: 0, activeProductCount: 0 };
+      }),
+    );
+  });
+
   app.put("/api/categories/:id", owner, async (req, res) => {
-    const b = z.object({ name, active: z.boolean() }).parse(req.body);
+    const b = categoryInput.parse(req.body);
+    const norm = normalizeTextKey(b.name);
     res.json(
       await withShop(req, async ({ session }) => {
-        const c = await Category.findOneAndUpdate(
-          { _id: recordId(req), ...scoped(req) },
-          { $set: b },
-          { new: true, session },
+        const catId = recordId(req);
+        const existing = await Category.findOne({ _id: catId, ...scoped(req) }).session(session);
+        if (!existing) fail(404, "Category not found");
+        const dup = await Category.exists({
+          ...scoped(req),
+          _id: { $ne: catId },
+          $or: [
+            { normalizedName: norm },
+            { name: new RegExp(`^${b.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
+          ],
+        }).session(session);
+        if (dup) fail(409, `Category "${b.name}" already exists in this shop`);
+        existing.name = b.name;
+        existing.normalizedName = norm;
+        existing.description = b.description;
+        existing.active = b.active;
+        await existing.save({ session });
+        await audit(req, "category.update", { categoryId: existing._id, name: existing.name, active: existing.active }, session);
+        const productCount = await Product.countDocuments({ ...scoped(req), categoryId: existing._id }).session(session);
+        return { ...existing.toObject(), productCount };
+      }),
+    );
+  });
+
+  app.delete("/api/categories/:id", owner, async (req, res) => {
+    res.json(
+      await withShop(req, async ({ session }) => {
+        const catId = recordId(req);
+        const existing = await Category.findOne({ _id: catId, ...scoped(req) }).session(session);
+        if (!existing) fail(404, "Category not found");
+        const productCount = await Product.countDocuments({
+          ...scoped(req),
+          categoryId: existing._id,
+        }).session(session);
+        if (productCount > 0) {
+          fail(
+            409,
+            `Cannot delete "${existing.name}" because ${productCount} product(s) use it. Deactivate it or reassign those products first.`,
+          );
+        }
+        await Category.deleteOne({ _id: existing._id, ...scoped(req) }).session(session);
+        await audit(req, "category.delete", { categoryId: existing._id, name: existing.name }, session);
+        return { ok: true, deletedId: existing._id };
+      }),
+    );
+  });
+
+  // --- HYBRID SHOP-SPECIFIC UNIT MANAGEMENT ---
+  const unitInput = z.object({
+    name: z.string().trim().min(1).max(60),
+    symbol: z
+      .string()
+      .trim()
+      .min(1)
+      .max(24)
+      .regex(UNIT_SYMBOL_REGEX, "Symbol must be 1–24 chars (letters, numbers, '.', '-', '_')"),
+    description: z.string().trim().max(200).default(""),
+    allowDecimal: z.boolean().default(false),
+    active: z.boolean().default(true),
+  });
+
+  app.get("/api/units", async (req, res) => {
+    const f = scoped(req);
+    const q = String(req.query.q || "").trim().toLowerCase();
+    const [customUnits, productAgg] = await Promise.all([
+      Unit.find(f).sort({ name: 1 }).lean(),
+      Product.aggregate([
+        { $match: { shopId: req.user.shopId } },
+        {
+          $group: {
+            _id: "$unit",
+            productCount: { $sum: 1 },
+            activeProductCount: { $sum: { $cond: ["$active", 1, 0] } },
+          },
+        },
+      ]),
+    ]);
+    const counts = new Map(productAgg.map((x) => [String(x._id), x]));
+    let defaults = DEFAULT_UNITS.map((u) => {
+      const stat = counts.get(u.symbol);
+      return {
+        ...u,
+        productCount: stat?.productCount || 0,
+        activeProductCount: stat?.activeProductCount || 0,
+      };
+    });
+    let custom = customUnits.map((u) => {
+      const stat = counts.get(u.symbol);
+      return {
+        ...u,
+        isDefault: false,
+        productCount: stat?.productCount || 0,
+        activeProductCount: stat?.activeProductCount || 0,
+      };
+    });
+    if (q) {
+      defaults = defaults.filter((u) => `${u.name} ${u.symbol}`.toLowerCase().includes(q));
+      custom = custom.filter((u) =>
+        `${u.name} ${u.symbol} ${u.description || ""}`.toLowerCase().includes(q),
+      );
+    }
+    res.json({ defaults, custom });
+  });
+
+  app.post("/api/units", owner, async (req, res) => {
+    const b = unitInput.parse(req.body);
+    const normalizedName = normalizeTextKey(b.name);
+    const normalizedSymbol = normalizeTextKey(b.symbol);
+    const conflictsDefault = DEFAULT_UNITS.some(
+      (d) =>
+        normalizeTextKey(d.symbol) === normalizedSymbol ||
+        normalizeTextKey(d.name) === normalizedName,
+    );
+    if (conflictsDefault)
+      fail(409, `"${b.name}" (${b.symbol}) is already a built-in default unit`);
+
+    res.status(201).json(
+      await withShop(req, async ({ session }) => {
+        const dup = await Unit.exists({
+          ...scoped(req),
+          $or: [{ normalizedSymbol }, { normalizedName }],
+        }).session(session);
+        if (dup)
+          fail(409, `A custom unit named "${b.name}" or symbol "${b.symbol}" already exists in this shop`);
+        const [created] = await Unit.create(
+          [
+            {
+              ...b,
+              normalizedName,
+              normalizedSymbol,
+              ...scoped(req),
+            },
+          ],
+          { session },
         );
-        if (!c) fail(404, "Category not found");
-        return c;
+        await audit(req, "unit.create", { unitId: created._id, symbol: created.symbol }, session);
+        return { ...created.toObject(), isDefault: false, productCount: 0, activeProductCount: 0 };
+      }),
+    );
+  });
+
+  app.put("/api/units/:id", owner, async (req, res) => {
+    const b = unitInput.parse(req.body);
+    const normalizedName = normalizeTextKey(b.name);
+    const normalizedSymbol = normalizeTextKey(b.symbol);
+    const conflictsDefault = DEFAULT_UNITS.some(
+      (d) =>
+        normalizeTextKey(d.symbol) === normalizedSymbol ||
+        normalizeTextKey(d.name) === normalizedName,
+    );
+    if (conflictsDefault)
+      fail(409, `"${b.name}" (${b.symbol}) conflicts with a built-in default unit`);
+
+    res.json(
+      await withShop(req, async ({ session }) => {
+        const unitId = recordId(req);
+        const existing = await Unit.findOne({ _id: unitId, ...scoped(req) }).session(session);
+        if (!existing) fail(404, "Custom unit not found");
+
+        const productCount = await Product.countDocuments({
+          ...scoped(req),
+          unit: existing.symbol,
+        }).session(session);
+        if (existing.symbol !== b.symbol && productCount > 0) {
+          fail(
+            409,
+            `Unit symbol "${existing.symbol}" cannot be renamed because ${productCount} product(s) use it. You may update the display name, description, or status.`,
+          );
+        }
+
+        const dup = await Unit.exists({
+          ...scoped(req),
+          _id: { $ne: unitId },
+          $or: [{ normalizedSymbol }, { normalizedName }],
+        }).session(session);
+        if (dup)
+          fail(409, `Another custom unit with name "${b.name}" or symbol "${b.symbol}" already exists`);
+
+        existing.name = b.name;
+        existing.symbol = b.symbol;
+        existing.normalizedName = normalizedName;
+        existing.normalizedSymbol = normalizedSymbol;
+        existing.description = b.description;
+        existing.allowDecimal = b.allowDecimal;
+        existing.active = b.active;
+        await existing.save({ session });
+        await audit(req, "unit.update", { unitId: existing._id, symbol: existing.symbol, active: existing.active }, session);
+        return { ...existing.toObject(), isDefault: false, productCount };
+      }),
+    );
+  });
+
+  app.delete("/api/units/:id", owner, async (req, res) => {
+    res.json(
+      await withShop(req, async ({ session }) => {
+        const unitId = recordId(req);
+        const existing = await Unit.findOne({ _id: unitId, ...scoped(req) }).session(session);
+        if (!existing) fail(404, "Custom unit not found");
+        const [productCount, saleCount] = await Promise.all([
+          Product.countDocuments({ ...scoped(req), unit: existing.symbol }).session(session),
+          Sale.countDocuments({ ...scoped(req), "lines.unit": existing.symbol }).session(session),
+        ]);
+        if (productCount > 0 || saleCount > 0) {
+          fail(
+            409,
+            `Cannot delete unit "${existing.symbol}" because it is used by ${productCount} product(s) and ${saleCount} historical sale(s). Deactivate it instead.`,
+          );
+        }
+        await Unit.deleteOne({ _id: existing._id, ...scoped(req) }).session(session);
+        await audit(req, "unit.delete", { unitId: existing._id, symbol: existing.symbol }, session);
+        return { ok: true, deletedId: existing._id };
       }),
     );
   });
@@ -524,6 +785,13 @@ export function createApp({ storageClient = createClient } = {}) {
           .parse(req.body.stockMilli ?? 0)
       : 0;
     return withShop(req, async ({ session, shop, plan }) => {
+      let p = isNew
+        ? null
+        : await Product.findOne({ _id: recordId(req), ...scoped(req) }).session(
+            session,
+          );
+      if (!isNew && !p) fail(404, "Product not found");
+
       let categoryDoc = null;
       if (b.categoryId) {
         categoryDoc = await Category.findOne({
@@ -531,14 +799,33 @@ export function createApp({ storageClient = createClient } = {}) {
           ...scoped(req),
         }).session(session);
         if (!categoryDoc) fail(400, "Category not found in this shop");
+        const keepingSameCategory =
+          !isNew && String(p.categoryId || "") === String(categoryDoc._id);
+        if (!categoryDoc.active && !keepingSameCategory) {
+          fail(400, `Category "${categoryDoc.name}" is inactive. Activate it or pick an active category.`);
+        }
       }
       await validateImage(b.image, req.user.shopId, session);
-      let p = isNew
-        ? null
-        : await Product.findOne({ _id: recordId(req), ...scoped(req) }).session(
-            session,
-          );
-      if (!isNew && !p) fail(404, "Product not found");
+
+      // Validate hybrid unit (built-in default OR shop-owned custom unit)
+      const isDefaultUnit = DEFAULT_UNIT_SYMBOLS.includes(b.unit);
+      let customUnitDoc = null;
+      if (!isDefaultUnit) {
+        customUnitDoc = await Unit.findOne({
+          ...scoped(req),
+          normalizedSymbol: normalizeTextKey(b.unit),
+        }).session(session);
+        if (!customUnitDoc) {
+          fail(400, `Unit "${b.unit}" is not available for this shop`);
+        }
+        // Always normalize to canonical stored symbol casing
+        b.unit = customUnitDoc.symbol;
+        const keepingSameUnit = !isNew && p.unit === customUnitDoc.symbol;
+        if (!customUnitDoc.active && !keepingSameUnit) {
+          fail(400, `Unit "${customUnitDoc.name}" is inactive. Activate it in Unit Management before assigning to new products.`);
+        }
+      }
+
       if (isNew && b.unit === "g")
         fail(
           400,
@@ -557,11 +844,14 @@ export function createApp({ storageClient = createClient } = {}) {
         )) >= plan.maxProducts
       )
         fail(403, "Plan product limit reached");
+      const customUnitMap = customUnitDoc
+        ? new Map([[customUnitDoc.normalizedSymbol, customUnitDoc]])
+        : null;
       if (
-        ["piece", "pack"].includes(b.unit) &&
+        unitRequiresWholeNumber(b.unit, customUnitMap) &&
         (isNew ? opening : p.stockMilli) % 1000
       )
-        fail(400, "Piece and pack stock must be whole numbers");
+        fail(400, `Stock for unit "${b.unit}" must be whole numbers`);
 
       async function allocateSku() {
         const shopCode = shop.code || deriveShopCode(shop.name, shop._id);
@@ -667,8 +957,15 @@ export function createApp({ storageClient = createClient } = {}) {
           p.stockMilli + b.deltaMilli > 1000000000
         )
           fail(409, "Stock would be outside allowed range");
-        if (["piece", "pack"].includes(p.unit) && b.deltaMilli % 1000)
-          fail(400, "Piece and pack stock must be whole numbers");
+        const customUnitDoc = await Unit.findOne({
+          ...scoped(req),
+          normalizedSymbol: normalizeTextKey(p.unit),
+        }).session(session);
+        const customUnitMap = customUnitDoc
+          ? new Map([[customUnitDoc.normalizedSymbol, customUnitDoc]])
+          : null;
+        if (unitRequiresWholeNumber(p.unit, customUnitMap) && b.deltaMilli % 1000)
+          fail(400, `Stock adjustments for unit "${p.unit}" must be whole numbers`);
         p.stockMilli += b.deltaMilli;
         await p.save({ session });
         await Movement.create(
@@ -943,13 +1240,15 @@ export function createApp({ storageClient = createClient } = {}) {
         ? "SKU"
         : fields.includes("barcode")
           ? "Barcode"
-          : fields.includes("email")
-            ? "Email"
-            : fields.includes("code")
-              ? "Plan code"
-              : fields.includes("name")
-                ? "Category name"
-                : "Record";
+          : fields.includes("normalizedSymbol") || fields.includes("normalizedName")
+            ? "Category or unit"
+            : fields.includes("email")
+              ? "Email"
+              : fields.includes("code")
+                ? "Plan code"
+                : fields.includes("name")
+                  ? "Category name"
+                  : "Record";
       return res.status(409).json({
         message: `${label} already exists`,
       });
