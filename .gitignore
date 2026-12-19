@@ -1,0 +1,9 @@
+node_modules/
+client/dist/
+.env
+server/.env
+client/.env
+*.log
+.cache/
+.mongo-data/
+backups/
